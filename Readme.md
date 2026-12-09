@@ -94,9 +94,11 @@ This engine is intentionally **NOT** thread-safe for concurrent mutation and que
 
 Instead, utilize the **Read-Copy-Update (RCU) / Atomic Swap pattern**:
 1. Construct a new `StringPatternMatch` instance offline in a background thread.
-2. Populate the new instance with the updated pattern rules via `AddPattern()`.
-3. Atomically swap the active engine pointer (e.g., using `std::atomic<std::shared_ptr<T>>`).
-4. Readers atomically load the pointer and execute `Search()` completely lock-free.
+2. Pre-allocate capacity with `Reserve()` and populate the new instance with the updated pattern rules via `AddPattern()`.
+3. Publish the populated instance atomically via RCU / epoch-based shared pointers (such as [LockFreeSharedPtr](https://github.com/adanil-code/LockFreeSharedPtr)) or `std::atomic<std::shared_ptr<T>>`.
+4. Readers atomically acquire the active snapshot and execute `Search()` without blocking writers or serializing concurrent reads.
+
+> **Performance Note:** While `std::atomic<std::shared_ptr<T>>` provides a zero-dependency C++20 baseline, most standard library implementations are not genuinely lock-free (`is_lock_free() == false`) and incur shared reference-count cache-line contention under heavy multi-core read traffic. For maximum multi-core scalability on high-frequency read paths, prefer an epoch-based / truly lock-free shared pointer such as [LockFreeSharedPtr](https://github.com/adanil-code/LockFreeSharedPtr).
 
 ---
 
@@ -169,6 +171,13 @@ explicit StringPatternMatch(OptimizationMode mode   = OptimizationMode::Auto,
 ```
 * Initializes the pattern engine with the specified SIMD optimization mode and casing policy. Resolves internal function pointers for hashing and comparisons.
 * **Ownership Semantics:** `StringPatternMatch` is **move-only** (copy construction and copy assignment are deleted to prevent dangling `PatternEntry` pointers into `m_stringArena`).
+
+```cpp
+void Reserve(size_t expectedPatterns);
+```
+* Pre-allocates internal pattern arena (`m_patternArena`) and hash map (`m_hashMap`) capacity to minimize intermediate reallocations and rehashing during bulk registration or offline RCU rebuilds.
+* **`expectedPatterns`**: Estimated number of patterns to be registered.
+* **WARNING:** This method is not thread-safe. Do not call `Reserve()` concurrently with `Search()` or other mutating methods without external synchronization.
 
 ```cpp
 void Clear() noexcept;
@@ -372,6 +381,78 @@ int main()
 }
 ```
 
+#### Live Rule Reloads (RCU Rebuild Example)
+
+Do not guard queries with a mutex. Build a new `StringPatternMatch` instance offline using `Reserve()` and `AddPattern()`, then publish it atomically via RCU / epoch-based shared pointers (such as [LockFreeSharedPtr](https://github.com/adanil-code/LockFreeSharedPtr)) or `std::atomic<std::shared_ptr<T>>`.
+
+The self-contained C++20 example below uses `std::atomic<std::shared_ptr<const T>>`; for high-contention multi-core read workloads, replace `m_activeMatcher` with [LockFreeSharedPtr](https://github.com/adanil-code/LockFreeSharedPtr) to eliminate internal STL locking and shared reference-count cache-line bouncing:
+
+```cpp
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+#include "string_pattern_match.h"
+
+struct RuleDefinition
+{
+    std::string   Pattern;
+    WildcardScope Scope;
+    uint32_t      RuleId;
+};
+
+class ConcurrentRuleEngine
+{
+    using Matcher = StringPatternMatchA<uint32_t>;
+
+public:
+    // Writer path: builds a new matcher offline and atomically publishes it.
+    // Serialize concurrent writers externally if multiple threads trigger reloads.
+    void ReloadRules(const std::vector<RuleDefinition>& rules)
+    {
+        auto nextMatcher = std::make_shared<Matcher>(OptimizationMode::Auto);
+
+        // Pre-allocate internal pattern arena and hash buckets to avoid intermediate reallocations
+        nextMatcher->Reserve(rules.size());
+
+        for (const RuleDefinition& rule : rules)
+        {
+            nextMatcher->AddPattern(rule.Pattern, rule.Scope, uint32_t{ rule.RuleId });
+        }
+
+        // Atomically swap in the populated snapshot; the old instance is freed once active readers finish
+        m_activeMatcher.store(std::move(nextMatcher), std::memory_order_release);
+    }
+
+    // Reader path: non-blocking across concurrent threads (use LockFreeSharedPtr for wait-free/lock-free scaling)
+    bool Match(std::string_view text,
+               uint32_t&        outRuleId) const noexcept
+    {
+        std::shared_ptr<const Matcher> snapshot = m_activeMatcher.load(std::memory_order_acquire);
+        if (!snapshot)
+        {
+            return false;
+        }
+
+        uint32_t* matchedId = nullptr;
+        if (snapshot->Search(text, matchedId))
+        {
+            // Copy payload value while snapshot keeps the matcher's internal arena alive
+            outRuleId = *matchedId;
+            return true;
+        }
+
+        return false;
+    }
+
+private:
+    std::atomic<std::shared_ptr<const Matcher>> m_activeMatcher;
+};
+```
+
 ---
 
 ## Benchmarks & Scaling Performance
@@ -390,7 +471,7 @@ The test harness isolates execution and measures string evaluation performance u
   $$\text{BytesPerOp} = \text{TargetTextLength} \times \text{sizeof(CharT)}$$
   $$\text{Throughput (MB/s)} = \frac{\text{Ops/sec} \times \text{BytesPerOp}}{1{,}048{,}576}$$
   On Windows systems, `wchar_t` is 2 bytes (UTF-16 LE). On Linux (glibc), `wchar_t` is 4 bytes (UTF-32). Consequently, an identical operation rate (Ops/sec) yields double the reported MB/s throughput on Linux for wide characters. While 4-byte wide characters increase memory bus bandwidth and cache footprint, their 32-bit alignment maps directly to AVX2/AVX-512 integer vector lanes without unpacking overhead.
-* **Linux Distribution Parity (Fedora & Ubuntu):** Benchmarks executed under Ubuntu 26.04.1 LTS on the identical virtual machine host demonstrate throughput and latency metrics that align within margin of error (< 1% variance) with Fedora results. Because both environments utilize the same glibc 4-byte `wchar_t` ABI and comparable toolchain backends, performance in Linux user space is governed by compiler code generation and vector width rather than distribution-specific runtime characteristics.
+* **Linux Distribution Parity (Fedora & Ubuntu):** Benchmarks executed under Ubuntu 26.04.1 LTS on the identical virtual machine host demonstrate throughput and latency metrics that align within margin of error (< 1% variance) with Fedora results. Since both environments utilize the same glibc 4-byte `wchar_t` ABI and comparable toolchain backends, performance in Linux user space is governed by compiler code generation and vector width rather than distribution-specific runtime characteristics.
 * **Per-Operation Latency:** High-resolution timers (`std::chrono::high_resolution_clock`) capture duration within the measurement loop. Total operation counts divide execution time to determine the average evaluation latency per `Search()` call in nanoseconds (ns) or microseconds ($\mu\text{s}$).
 
 ---

@@ -2070,6 +2070,15 @@ namespace StringPatternMatchDetail
 
     public:
         // -------------------------------------------------------------------------------------------
+        // Pre-allocates internal pattern arena and hash map capacity to minimize reallocations
+        // and rehashing during bulk pattern registration or offline RCU rebuilds.
+        //
+        // Parameters:
+        //   expectedPatterns - Estimated number of patterns to be registered.
+        // -------------------------------------------------------------------------------------------
+        void Reserve(size_t expectedPatterns);
+
+        // -------------------------------------------------------------------------------------------
         // Parses a pattern, extracts its literal prefix, calculates its hash, and
         // maps it to the provided context.
         //
@@ -2374,6 +2383,23 @@ namespace StringPatternMatchDetail
     }
 
     // -------------------------------------------------------------------------------------------
+    // Pre-allocates internal pattern arena and hash map capacity to minimize reallocations
+    // and rehashing during bulk pattern registration or offline RCU rebuilds.
+    //
+    // WARNING: This method is not thread-safe. Do not call Reserve() concurrently with 
+    // Search() or other mutating methods without external synchronization.
+    //
+    // Parameters:
+    //   expectedPatterns - Estimated number of patterns to be registered.
+    // -------------------------------------------------------------------------------------------
+    template <SupportedChar CharT, typename TContext, CasePolicy<CharT> TPolicy>
+    void StringPatternMatchImpl<CharT, TContext, TPolicy>::Reserve(size_t expectedPatterns)
+    {
+        m_patternArena.reserve(expectedPatterns);
+        m_hashMap.reserve(expectedPatterns);
+    }
+
+    // -------------------------------------------------------------------------------------------
     // Parses a pattern, extracts its literal prefix, calculates its hash, and
     // maps it to the provided context.
     //
@@ -2561,20 +2587,15 @@ namespace StringPatternMatchDetail
                 lengthAdded = true;
             }
 
-            // Register pattern in the lookup bucket using intrusive chaining (FIFO Append)
-            auto mapIterator = m_hashMap.find(hash);
+            // Register pattern in the lookup bucket using single-probe intrusive chaining (FIFO Append)
+            auto [mapIterator, inserted] = m_hashMap.try_emplace(hash, HashBucket{newIndex, newIndex});
 
-            if (mapIterator != m_hashMap.end())
+            if (!inserted)
             {
                 // Append to the existing tail to preserve FIFO evaluation order
                 uint32_t tailIndex = mapIterator->second.tailIndex;
                 m_patternArena[tailIndex].nextEntryIndex = newIndex;
                 mapIterator->second.tailIndex = newIndex;
-            }
-            else
-            {
-                // First entry for this hash bucket
-                m_hashMap.emplace(hash, HashBucket{newIndex, newIndex});
             }
 
             // Commit non-throwing metadata and filter updates after all allocations succeed
@@ -2593,7 +2614,10 @@ namespace StringPatternMatchDetail
             }
 
             // Register hash-existence filter signature to accelerate search map bypass
-            AddToHashFilter(hash);
+            if (inserted)
+            {
+                AddToHashFilter(hash);
+            }
         }
         catch (...)
         {
@@ -3585,6 +3609,7 @@ public:
     using StringType     = typename Base::StringType;
 
     // Inherit the zero-cost primitive pointer+length APIs directly from the base class
+    using Base::Reserve;
     using Base::AddPattern;
     using Base::Search;
     using Base::Clear;
